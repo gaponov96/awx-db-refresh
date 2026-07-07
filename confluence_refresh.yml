@@ -1,0 +1,105 @@
+---
+- name: Prepare target directory
+  hosts: confluence_target
+  become: true
+  tasks:
+    - name: Create received dump directory
+      ansible.builtin.file:
+        path: /mnt/nvme/volume/db-refresh-test/confluence-received
+        state: directory
+        owner: admin1
+        group: admin1
+        mode: "0755"
+
+- name: Create Confluence dump on source
+  hosts: confluence_source
+  become: true
+  tasks:
+    - name: Create source dump directory
+      ansible.builtin.file:
+        path: /mnt/nvme/volume/db-refresh-test/confluence-source
+        state: directory
+        owner: postgres
+        group: users
+        mode: "0750"
+
+    - name: Create compressed dump
+      ansible.builtin.command: >
+        sudo -u postgres bash /mnt/nvme/volume/db-refresh-scripts/create_postgres_db_dump.sh
+        --db-name confluence
+        --dump-dir /mnt/nvme/volume/db-refresh-test/confluence-source
+        --pg-user postgres
+        --pg-port 5432
+
+    - name: Allow admin1 to copy latest dump
+      ansible.builtin.shell: |
+        set -euo pipefail
+        DUMP_FILE="$(ls -1t /mnt/nvme/volume/db-refresh-test/confluence-source/confluence_*.sql.gz | head -n 1)"
+        chgrp users "$DUMP_FILE"
+        chmod 640 "$DUMP_FILE"
+      args:
+        executable: /bin/bash
+
+- name: Copy Confluence dump from source to target
+  hosts: confluence_source
+  become: true
+  tasks:
+    - name: Copy latest dump to target
+      ansible.builtin.command: >
+        sudo -u admin1 bash /mnt/nvme/volume/db-refresh-scripts/copy_latest_postgres_dump.sh
+        --dump-dir /mnt/nvme/volume/db-refresh-test/confluence-source
+        --remote-user admin1
+        --remote-host 192.168.0.213
+        --remote-dir /mnt/nvme/volume/db-refresh-test/confluence-received
+
+- name: Restore Confluence test database on target
+  hosts: confluence_target
+  become: true
+  tasks:
+    - name: Find latest received dump
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ls -1t /mnt/nvme/volume/db-refresh-test/confluence-received/confluence_*.sql.gz | head -n 1
+      args:
+        executable: /bin/bash
+      register: latest_dump
+      changed_when: false
+
+    - name: Make dump readable by postgres
+      ansible.builtin.file:
+        path: "{{ latest_dump.stdout }}"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+
+    - name: Stop Confluence test container
+      ansible.builtin.shell: docker stop confluence_test || true
+      args:
+        executable: /bin/bash
+
+    - name: Restore Confluence test database
+      ansible.builtin.command: >
+        sudo -u postgres bash /mnt/nvme/volume/db-refresh-scripts/restore_confluence_dev_db.sh
+        --dump-file {{ latest_dump.stdout }}
+        --db-name confluence_test
+        --db-owner confluence
+        --pg-admin-user postgres
+        --pg-port 5432
+        --dev-base-url http://192.168.0.212:18090
+        --lc-collate ru_RU.UTF-8
+        --lc-ctype ru_RU.UTF-8
+
+    - name: Start Confluence test container
+      ansible.builtin.command: docker start confluence_test
+
+    - name: Wait for Confluence HTTP
+      ansible.builtin.uri:
+        url: http://127.0.0.1:18090/
+        method: GET
+        follow_redirects: none
+        status_code: [200, 301, 302, 303, 401, 403, 503]
+        timeout: 15
+      register: confluence_http
+      retries: 40
+      delay: 15
+      until: confluence_http.status is defined and confluence_http.status in [200, 301, 302, 303, 401, 403, 503]
